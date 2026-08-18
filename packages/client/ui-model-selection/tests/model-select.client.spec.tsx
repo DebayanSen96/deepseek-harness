@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-runtime/client'
 import type { ComponentProps } from 'react'
 import type { ModelDirectoryState } from '../src/client/directory.ts'
 import { ModelSelect } from '../src/client/ModelSelect.tsx'
+import {
+  deepSeekPricingPeriodAt, millisecondsToNextDeepSeekPricingBoundary,
+} from '../src/client/pricing-period.ts'
 import { zh } from '../src/client/locales.ts'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 
@@ -45,7 +48,63 @@ function state(overrides: Partial<ModelDirectoryState> = {}): ModelDirectoryStat
   }
 }
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
+})
+
+describe('DeepSeek API pricing period', () => {
+  it.each([
+    ['2026-08-17T00:59:59.999Z', 'offPeak'],
+    ['2026-08-17T01:00:00.000Z', 'peak'],
+    ['2026-08-17T03:59:59.999Z', 'peak'],
+    ['2026-08-17T04:00:00.000Z', 'offPeak'],
+    ['2026-08-17T06:00:00.000Z', 'peak'],
+    ['2026-08-17T10:00:00.000Z', 'offPeak'],
+  ])('maps %s to %s', (instant, expected) => {
+    expect(deepSeekPricingPeriodAt(new Date(instant))).toBe(expected)
+  })
+
+  it('finds the next boundary within the day and across midnight', () => {
+    expect(millisecondsToNextDeepSeekPricingBoundary(new Date('2026-08-17T00:59:59.900Z'))).toBe(100)
+    expect(millisecondsToNextDeepSeekPricingBoundary(new Date('2026-08-17T23:00:00.000Z'))).toBe(2 * 60 * 60_000)
+  })
+
+  it('renders the current period, explains the IST schedule, and changes at the boundary', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-08-17T00:59:59.900Z'))
+    render(<ModelSelect
+      locked={false}
+      available
+      directory={createSnapshotStore(state())}
+      load={vi.fn()}
+      select={vi.fn().mockResolvedValue(true)}
+      t={t}
+    />)
+
+    const offPeak = screen.getByLabelText(/DeepSeek API 当前为低谷费率/)
+    expect(offPeak.getAttribute('data-pricing-period')).toBe('offPeak')
+    fireEvent.focus(offPeak)
+    expect(screen.getByRole('tooltip').textContent).toContain('上午 6:30–9:30、上午 11:30–下午 3:30')
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(126) })
+    const peak = screen.getByLabelText(/DeepSeek API 当前为峰时费率/)
+    expect(peak.getAttribute('data-pricing-period')).toBe('peak')
+  })
+
+  it('hides provider-specific pricing for another provider', () => {
+    const { container } = render(<ModelSelect
+      locked={false}
+      available
+      directory={createSnapshotStore(state({ current: { provider: 'other', model: 'model' } }))}
+      load={vi.fn()}
+      select={vi.fn().mockResolvedValue(true)}
+      t={t}
+    />)
+
+    expect(container.querySelector('[data-pricing-period]')).toBeNull()
+  })
+})
 
 describe('ModelSelect reasoning effort', () => {
   it('renders adapter metadata and submits the effort as part of the session selection', async () => {

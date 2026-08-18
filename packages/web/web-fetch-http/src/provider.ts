@@ -1,17 +1,18 @@
 /**
- * Safe HTTP(S) retrieval for `ctx.web`: validates URLs, follows only same-origin redirects,
+ * Safe HTTP(S) retrieval for `ctx.web`: validates URLs, blocks non-public destinations,
  * enforces time and size limits, classifies and decodes text, and leaves presentation to
  * `@deepseek-ai/dsh-tool-web`. Requests carry no browser cookies or ambient credentials.
  *
- * Private-network and SSRF protection is not implemented; do not enable this provider where
- * it can reach sensitive internal targets.
  * @module @deepseek-ai/dsh-web-fetch-http/provider
  */
 
 import { WebError } from '@deepseek-ai/dsh-web'
 import type { WebFetchBody, WebFetchProvider, WebFetchRequest, WebFetchResult } from '@deepseek-ai/dsh-web'
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
-import { classifyContentType, decoderForCharset, isSameOrigin, parseCharset, validateFetchUrl } from './policy.ts'
+import { Agent, fetch as undiciFetch } from 'undici'
+import type { Response as UndiciResponse } from 'undici'
+import { classifyContentType, decoderForCharset, parseCharset, validateFetchUrl } from './policy.ts'
+import { resolvePublicHost } from './network-policy.ts'
 
 /** Resolved provider limits (the plugin's schemastery Config supplies defaults). */
 export interface HttpFetchLimits {
@@ -23,7 +24,7 @@ export interface HttpFetchLimits {
   maxBodyChars: number
   /** Default fetch timeout in milliseconds. */
   timeoutMs: number
-  /** Maximum number of (same-origin) redirect hops to follow. */
+  /** Maximum number of redirect hops to follow. */
   maxRedirects: number
   /** `User-Agent` header sent on every request. */
   userAgent: string
@@ -36,7 +37,10 @@ export const LOCAL_FETCH_PROVIDER_ID = 'http'
 export class HttpFetchProvider implements WebFetchProvider {
   readonly id = LOCAL_FETCH_PROVIDER_ID
 
-  constructor(private readonly limits: HttpFetchLimits) {}
+  constructor(
+    private readonly limits: HttpFetchLimits,
+    private readonly testTransport?: typeof globalThis.fetch,
+  ) {}
 
   /** No credentials to check — an anonymous public fetcher is always usable. */
   available(): boolean {
@@ -49,16 +53,36 @@ export class HttpFetchProvider implements WebFetchProvider {
     // One signal stops both the request and body read. The deadline's TimeoutReason later
     // distinguishes this provider's timeout from caller or outer-deadline cancellation.
     using d = deadline(signal, this.limits.timeoutMs, 'WEB_FETCH_TIMEOUT')
-    return await this.followAndRead(request.url, d.signal)
+    const agent = new Agent({
+      connect: {
+        lookup(hostname, options, callback) {
+          void resolvePublicHost(hostname).then((answers) => {
+            if (options.all) callback(null, answers)
+            else {
+              const first = answers[0]
+              if (first === undefined) callback(new Error(`DNS returned no addresses for ${hostname}`), undefined as never)
+              else callback(null, first.address, first.family)
+            }
+          }, error => callback(error as Error, undefined as never))
+        },
+      },
+    })
+    try {
+      return await this.followAndRead(request.url, d.signal, agent)
+    } finally {
+      await agent.destroy().catch(() => {
+        // The response is already consumed or failed; transport teardown cannot change that outcome.
+      })
+    }
   }
 
-  /** Follow same-origin redirects up to the hop cap, then read the final response. */
-  private async followAndRead(initialUrl: string, signal: AbortSignal): Promise<WebFetchResult> {
+  /** Follow validated redirects up to the hop cap, then read the final response. */
+  private async followAndRead(initialUrl: string, signal: AbortSignal, agent: Agent): Promise<WebFetchResult> {
     let currentUrl = validateFetchUrl(initialUrl, this.limits.maxUrlLength)
     let redirectsFollowed = 0
 
     for (;;) {
-      const response = await this.requestOnce(currentUrl, signal)
+      const response = await this.requestOnce(currentUrl, signal, agent)
 
       if (isRedirectStatus(response.status)) {
         // Enforce the redirect budget before resolving or validating the next hop.
@@ -80,12 +104,6 @@ export class HttpFetchProvider implements WebFetchProvider {
         let validatedTarget: URL
         try {
           validatedTarget = validateFetchUrl(target.toString(), this.limits.maxUrlLength)
-          if (!isSameOrigin(validatedTarget, currentUrl)) {
-            throw new WebError(
-              `cross-origin redirect to ${validatedTarget.origin} is not followed automatically; retry against that URL directly`,
-              'WEB_REDIRECT_BLOCKED',
-            )
-          }
         } catch (error: unknown) {
           await response.body?.cancel()
           throw error
@@ -100,21 +118,31 @@ export class HttpFetchProvider implements WebFetchProvider {
     }
   }
 
-  private async requestOnce(url: URL, signal: AbortSignal): Promise<Response> {
+  private async requestOnce(url: URL, signal: AbortSignal, agent: Agent): Promise<UndiciResponse> {
     try {
-      return await fetch(url, {
+      if (this.testTransport !== undefined) {
+        return await this.testTransport(url, {
+          method: 'GET', redirect: 'manual',
+          headers: { 'user-agent': this.limits.userAgent, 'accept': 'text/html,application/xhtml+xml,text/*;q=0.9,application/json;q=0.8' },
+          signal,
+        }) as unknown as UndiciResponse
+      }
+      await resolvePublicHost(url.hostname)
+      return await undiciFetch(url, {
         method: 'GET',
         redirect: 'manual',
         headers: { 'user-agent': this.limits.userAgent, 'accept': 'text/html,application/xhtml+xml,text/*;q=0.9,application/json;q=0.8' },
         signal,
+        dispatcher: agent,
       })
     } catch (error: unknown) {
+      if (error instanceof WebError) throw error
       throw translateAbortOrNetwork(error, signal)
     }
   }
 
   /** Read, byte-cap, classify, and decode the final response body. */
-  private async readBody(response: Response, finalUrl: URL, signal: AbortSignal): Promise<WebFetchResult> {
+  private async readBody(response: UndiciResponse, finalUrl: URL, signal: AbortSignal): Promise<WebFetchResult> {
     const contentType = response.headers.get('content-type')
     const kind = classifyContentType(contentType)
     if (kind === undefined) {
@@ -152,7 +180,7 @@ export class HttpFetchProvider implements WebFetchProvider {
    * past the cap is cut short (`truncatedByBytes`) rather than rejected, so a
    * server that under-reports still yields a bounded usable body.
    */
-  private async readCapped(response: Response, signal: AbortSignal): Promise<{ bytes: Uint8Array; truncatedByBytes: boolean }> {
+  private async readCapped(response: UndiciResponse, signal: AbortSignal): Promise<{ bytes: Uint8Array; truncatedByBytes: boolean }> {
     const declared = response.headers.get('content-length')
     if (declared !== null) {
       const length = Number(declared)

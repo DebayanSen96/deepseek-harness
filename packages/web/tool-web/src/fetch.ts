@@ -13,6 +13,7 @@ import type { GenericCallView, JsonValue, ToolResult, WebFetchResultView } from 
 import type { WebFetchBody, WebFetchResult } from '@deepseek-ai/dsh-web'
 import { assertNever } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+import { extractMainHtml } from './extract-html.ts'
 
 /**
  * The shared HTML→markdown converter: turndown over its bundled domino DOM,
@@ -207,8 +208,6 @@ function exceedsConversionDepth(html: string): boolean {
 interface RenderedBody {
   /** Converted text, or raw HTML when conversion is unsafe or fails. */
   text: string
-  /** Whether the source was cut before conversion to bound synchronous work. */
-  sourceTruncated: boolean
 }
 
 /**
@@ -216,27 +215,26 @@ interface RenderedBody {
  *
  * @param body - the decoded body; `html` is converted via turndown, `text`
  *   passes through verbatim.
- * @param maxInputChars - maximum source characters processed synchronously.
+ * @param url - final response URL used to resolve relative document links.
  * @returns the rendered prefix and whether the source was cut. HTML nested
  *   beyond {@link MAX_CONVERSION_DEPTH} or rejected by turndown passes through
  *   raw; a degraded page beats an error for a body the provider decoded.
  */
-function renderBody(body: WebFetchBody, maxInputChars: number): RenderedBody {
-  const content = body.content.slice(0, maxInputChars)
-  const sourceTruncated = content.length !== body.content.length
+function renderBody(body: WebFetchBody, url: string): RenderedBody {
+  const content = body.content
   switch (body.kind) {
     case 'html':
-      if (exceedsConversionDepth(content)) return { text: content, sourceTruncated }
+      if (exceedsConversionDepth(content)) return { text: content }
       try {
-        return { text: turndown.turndown(content), sourceTruncated }
+        return { text: turndown.turndown(extractMainHtml(content, url)) }
       } catch {
         // turndown's DOM walk recurses per element; malformed markup the lexical
         // guard cannot model can still throw RangeError. Provider errors stay
         // structured WebErrors upstream; conversion failure downgrades to raw HTML.
-        return { text: content, sourceTruncated }
+        return { text: content }
       }
     case 'text':
-      return { text: content, sourceTruncated }
+      return { text: content }
     /* v8 ignore next 2 -- WebFetchBody is a closed union; this arm is unreachable and only makes adding a kind a compile error. */
     default:
       return assertNever(body, 'unhandled web fetch body kind')
@@ -309,9 +307,9 @@ const renderCache = new WeakMap<WebFetchResult, Map<number, RenderedFetch>>()
  */
 function computeFetchOutput(result: WebFetchResult, maxOutputChars: number): RenderedFetch {
   const header = `Fetched ${result.url} (HTTP ${result.statusCode})\n\n`
-  const rendered = renderBody(result.body, maxOutputChars)
+  const rendered = renderBody(result.body, result.url)
   const prefix = `${header}${rendered.text}`
-  const truncated = result.truncated || rendered.sourceTruncated || prefix.length > maxOutputChars
+  const truncated = result.truncated || prefix.length > maxOutputChars
   const full = `${prefix}${truncated ? TRUNCATION_FOOTER : ''}`
   if (full.length <= maxOutputChars) return { text: full, truncated }
   if (maxOutputChars < TRUNCATION_FOOTER.length) return { text: full.slice(0, maxOutputChars), truncated }
@@ -424,7 +422,7 @@ export function presentFetchResult(args: { url: string }, result: ToolResult): W
  * @param timeoutMs - the cooperative tool-call budget (ms) attached as the tool's
  *   `ToolDefinition.timeoutMs` for `@deepseek-ai/dsh-tool-call-timeout-policy` to enforce.
  * @param maxOutputChars - cap on the complete rendered tool output (see
- *   {@link formatFetchOutput}) and on source characters converted synchronously.
+ *   {@link formatFetchOutput}).
  */
 export function applyWebFetchTool(ctx: Context, timeoutMs: number, maxOutputChars: number): void {
   ctx.systemPrompt.section({

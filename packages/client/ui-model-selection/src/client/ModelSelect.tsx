@@ -19,10 +19,11 @@ import clsx from 'clsx'
 import type { ModelReasoningEffort, ModelSelection } from '@deepseek-ai/dsh-api-remotes/client'
 import {
   IconCheckOutline16, IconChevronDownOutline14, IconChevronRightOutline14,
-  IconWarningOutline16, Toast,
+  IconWarningOutline16, Toast, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ModelSelectInjected } from './slots.ts'
+import { useDeepSeekPricingPeriod } from './pricing-period.ts'
 import css from './ModelSelect.module.css'
 
 /** Which pane the dropdown shows: the two-row root or one drilled-in list. */
@@ -58,6 +59,7 @@ export function ModelSelect(
   // action was a load.
   const lastActionRef = useRef<'load' | 'select'>('load')
   const [toast, setToast] = useState<{ seq: number; text: string } | null>(null)
+  const pricingPeriod = useDeepSeekPricingPeriod()
   const toastSeq = useRef(0)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
@@ -209,6 +211,9 @@ export function ModelSelect(
     : effortLabel === undefined
       ? t('trigger.aria', { model: modelLabel })
       : t('trigger.ariaEffort', { model: modelLabel, effort: effortLabel })
+  const showPricingPeriod = state.current?.provider === 'deepseek-official'
+  const pricingLabel = t(`pricing.${pricingPeriod}`)
+  const pricingTooltip = t('pricing.tooltip', { period: pricingLabel })
   itemRefs.current = []
   let itemIndex = 0
   const itemRef = () => {
@@ -240,6 +245,19 @@ export function ModelSelect(
         {effortLabel !== undefined && <span className={css.triggerEffort}>{effortLabel}</span>}
         <IconChevronDownOutline14 className={clsx(css.chevron, open && css.chevronOpen)} />
       </button>
+
+      {showPricingPeriod && (
+        <Tooltip label={pricingTooltip} side="top" delayMs={200} maxWidth={320}>
+          <span
+            className={clsx(css.pricingIndicator, pricingPeriod === 'peak' ? css.pricingPeak : css.pricingOffPeak)}
+            data-pricing-period={pricingPeriod}
+            aria-label={pricingTooltip}
+            tabIndex={0}
+          >
+            <IconWarningOutline16 size={16} />
+          </span>
+        </Tooltip>
+      )}
 
       {open && (
         <div

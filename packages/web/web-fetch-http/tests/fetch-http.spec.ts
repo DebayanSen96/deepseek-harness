@@ -37,7 +37,7 @@ afterEach(async () => {
 })
 
 function provider(overrides: Partial<HttpFetchLimits> = {}): HttpFetchProvider {
-  return new HttpFetchProvider({ ...limits, ...overrides })
+  return new HttpFetchProvider({ ...limits, ...overrides }, globalThis.fetch)
 }
 
 describe('policy helpers', () => {
@@ -180,10 +180,12 @@ describe('HttpFetchProvider redirects', () => {
     expect(result.url).toBe(`${base}/end`)
   })
 
-  it('blocks a cross-origin redirect with WEB_REDIRECT_BLOCKED', async () => {
-    handler = (_req, res) => { res.writeHead(302, { location: 'https://example.com/' }); res.end() }
+  it('follows a cross-origin redirect without forwarding ambient credentials', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://example.com/final' } }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } })))
     await expect(provider().fetch({ url: base }))
-      .rejects.toThrow(expect.objectContaining({ code: 'WEB_REDIRECT_BLOCKED' }))
+      .resolves.toMatchObject({ url: 'https://example.com/final', statusCode: 200 })
   })
 
   it('re-validates a redirect target, rejecting same-origin credentials in the Location', async () => {
@@ -373,7 +375,7 @@ describe('web-fetch-http plugin registration', () => {
     await ctx.plugin(WebRuntime, { fetchProvider: LOCAL_FETCH_PROVIDER_ID })
     const fiber = await ctx.plugin(fetchPlugin, {})
     await expect(ctx.web.fetch({ url: `${base}/` }))
-      .resolves.toMatchObject({ statusCode: 200 })
+      .rejects.toThrow(expect.objectContaining({ code: 'WEB_BLOCKED_URL' }))
     await fiber.dispose()
     await expect(ctx.web.fetch({ url: `${base}/` }))
       .rejects.toThrow(expect.objectContaining({ code: 'WEB_PROVIDER_CONFIGURED_MISSING' }))
@@ -423,7 +425,7 @@ describe('web-fetch-http plugin registration', () => {
     await ctx.plugin(WebRuntime, { fetchProvider: LOCAL_FETCH_PROVIDER_ID })
     const fiber = await ctx.plugin(fetchPlugin, { maxRedirects: 0 })
     await expect(ctx.web.fetch({ url: `${base}/` }))
-      .resolves.toMatchObject({ statusCode: 200 })
+      .rejects.toThrow(expect.objectContaining({ code: 'WEB_BLOCKED_URL' }))
     await fiber.dispose()
   })
 })

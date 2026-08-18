@@ -49,7 +49,7 @@ export interface Config {
 export const Config: z<Config> = z.object({
   maxUrlLength: z.number().default(2048),
   maxResponseBytes: z.number().default(5_000_000),
-  maxBodyChars: z.number().default(100_000),
+  maxBodyChars: z.number().default(1_000_000),
   timeoutMs: z.number().default(30_000),
   maxRedirects: z.number().default(5),
   userAgent: z.string().default(DEFAULT_USER_AGENT),

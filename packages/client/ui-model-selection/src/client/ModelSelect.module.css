@@ -1,5 +1,8 @@
 .root {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -60,6 +63,30 @@
 
 .chevronOpen {
   transform: rotate(180deg);
+}
+
+.pricingIndicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  outline: none;
+  cursor: help;
+}
+
+.pricingIndicator:focus-visible {
+  box-shadow: 0 0 0 2px var(--dsw-alias-border-l3);
+}
+
+.pricingOffPeak {
+  color: var(--dsw-alias-label-dimmed);
+}
+
+.pricingPeak {
+  color: var(--dsw-alias-state-warn-label);
 }
 
 .menu {

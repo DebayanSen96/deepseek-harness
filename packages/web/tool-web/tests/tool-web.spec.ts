@@ -333,19 +333,31 @@ describe('fetch formatting', () => {
     }
   })
 
-  it('bounds source conversion work before rendering a custom provider body', () => {
+  it('extracts before bounding the rendered output', () => {
     const spy = vi.spyOn(TurndownService.prototype, 'turndown').mockReturnValue('converted')
     try {
       const out = formatFetchOutput({
         url: 'https://a.test', statusCode: 200, truncated: false,
         body: { kind: 'html', content: `<p>${'x'.repeat(10_000)}</p>` },
       }, 500)
-      expect(spy).toHaveBeenCalledWith(`<p>${'x'.repeat(497)}`)
+      expect(spy).toHaveBeenCalledOnce()
       expect(out.length).toBeLessThanOrEqual(500)
-      expect(out).toContain('Content truncated')
+      expect(out).toContain('converted')
     } finally {
       spy.mockRestore()
     }
+  })
+
+  it('extracts late documentation main content and resolves relative links', () => {
+    const html = `<nav>${'menu '.repeat(100_000)}</nav><main><h1>Smart Collect 2.0</h1><p>${'API documentation '.repeat(20)}</p><pre><code>curl /v1/virtual_accounts</code></pre><a href="/docs/auth">Authentication</a></main>`
+    const output = formatFetchOutput({
+      url: 'https://razorpay.com/docs/api/payments/smart-collect-2/', statusCode: 200, truncated: false,
+      body: { kind: 'html', content: html },
+    }, 20_000)
+    expect(output).toContain('# Smart Collect 2.0')
+    expect(output).toContain('curl /v1/virtual_accounts')
+    expect(output).toContain('https://razorpay.com/docs/auth')
+    expect(output).not.toContain('menu menu')
   })
 
   it('validates url (non-empty), no timeout parameter', () => {
